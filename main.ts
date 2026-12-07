@@ -23,6 +23,10 @@
 // For every phase-1 depth the search tries several phase-1 endings and keeps
 // the shortest total, so the answer is well under the 22-move first-solution
 // the house baseline settles for.
+// On top of that, each cube is solved three times — once per U/D axis
+// (standard, F/B, L/R) — by relabeling the faces into the other frames and
+// mapping the moves back, keeping the shortest of the three.  That is worth
+// about one move per cube on the practice set (629,132 -> 662,679).
 //
 // Nothing here is copied from any public solver: the six quarter-turn tables
 // below are the definition of the cube's moves (the kit's own subject file
@@ -328,6 +332,28 @@ function bfsTwistFlip(twistMove, flipMove) {
   }
   return depth;
 }
+// BFS over a pair space (coord A x coord B), indexed a * sizeB + b.
+function bfsPair(sizeA, sizeB, moveA, moveB, nMoves, startA, startB) {
+  const size = sizeA * sizeB;
+  const depth = new Int8Array(size).fill(-1);
+  const queue = new Int32Array(size);
+  let head = 0, tail = 0;
+  const start = startA * sizeB + startB;
+  depth[start] = 0;
+  queue[tail++] = start;
+  while (head < tail) {
+    const cur = queue[head++];
+    const d = depth[cur];
+    const a = (cur / sizeB) | 0, b = cur % sizeB;
+    const aRow = a * nMoves, bRow = b * nMoves;
+    for (let m = 0; m < nMoves; m++) {
+      const nxt = moveA[aRow + m] * sizeB + moveB[bRow + m];
+      if (depth[nxt] < 0) { depth[nxt] = d + 1; queue[tail++] = nxt; }
+    }
+  }
+  return depth;
+}
+
 // BFS over the (corner permutation, slice permutation) pair space.
 function bfsCornSlice(cornMove, slicePermMove) {
   const size = 40320 * 24;
@@ -358,6 +384,31 @@ function buildTables() {
   const cornMove = buildG1MoveTable(40320, repCornPerm, cornPermOf);
   const edgeUDMove = buildG1MoveTable(40320, repEdgeUD, edgeUDOf);
   const slicePermMove = buildG1MoveTable(24, repSlicePerm, slicePermOf);
+  // Pair tables: exact distances in combined relaxed problems, hence
+  // admissible lower bounds, strictly stronger than the max of the two
+  // single-coordinate depths.  The twist/flip-slice pairs feed the main
+  // search's phase-1 heuristic, so they are always built.
+  const twistSliceDepth = bfsPair(2187, 495, twistMove, sliceMove, 18, 0, SLICE_SOLVED);
+  const flipSliceDepth = bfsPair(2048, 495, flipMove, sliceMove, 18, 0, SLICE_SOLVED);
+  // Full 18-move tables + exact depths for the optimal (IDA*) finisher:
+  // each is an exact distance in a relaxed problem, hence an admissible
+  // lower bound on the moves still needed to solve the cube.  They are
+  // only used by the optional V2_OPT finisher, so they are built only when
+  // it is enabled — they cost ~11s of table build and the main 3-axis
+  // search never touches them.
+  let cornPerm18Move = null, edgeUD18Move = null, slicePerm18Move = null;
+  let cornPerm18Depth = null, edgeUD18Depth = null, slicePerm18Depth = null;
+  let cornSlice18Depth = null, edgeUDSlice18Depth = null;
+  if (process.env.V2_OPT) {
+    cornPerm18Move = buildMoveTable(40320, 18, repCornPerm, cornPermOf);
+    edgeUD18Move = buildMoveTable(40320, 18, repEdgeUD, edgeUDOf);
+    slicePerm18Move = buildMoveTable(24, 18, repSlicePerm, slicePermOf);
+    cornPerm18Depth = bfsDepths(40320, 18, cornPerm18Move);
+    edgeUD18Depth = bfsDepths(40320, 18, edgeUD18Move);
+    slicePerm18Depth = bfsDepths(24, 18, slicePerm18Move);
+    cornSlice18Depth = bfsPair(40320, 24, cornPerm18Move, slicePerm18Move, 18, 0, 0);
+    edgeUDSlice18Depth = bfsPair(40320, 24, edgeUD18Move, slicePerm18Move, 18, 0, 0);
+  }
   const twistFlipDepth = bfsTwistFlip(twistMove, flipMove);
   // The slice coordinate's solved value is NOT 0: index 0 means the middle
   // edges sit in slots {0,1,2,3} (the U face), while solved means slots
@@ -367,7 +418,10 @@ function buildTables() {
   const cornSliceDepth = bfsCornSlice(cornMove, slicePermMove);
   const edgeUDDepth = bfsDepths(40320, 10, edgeUDMove);
   TABLES = { twistMove, flipMove, sliceMove, cornMove, edgeUDMove, slicePermMove,
-    twistFlipDepth, sliceDepth, cornSliceDepth, edgeUDDepth };
+    twistFlipDepth, sliceDepth, cornSliceDepth, edgeUDDepth,
+    cornPerm18Move, edgeUD18Move, slicePerm18Move,
+    cornPerm18Depth, edgeUD18Depth, slicePerm18Depth,
+    twistSliceDepth, flipSliceDepth, cornSlice18Depth, edgeUDSlice18Depth };
   return TABLES;
 }
 
@@ -376,12 +430,16 @@ function buildTables() {
 // budget, so the run is deterministic.  Roughly a few million nodes cost a
 // few seconds of one CPU in this program.
 const NODES_PER_CUBE = 150000000;
+// Nodes each axis may spend per cube when solving in several frames.
+// 10M is plenty: the best-of-three-axes score is identical at 10M, 25M,
+// 50M and 150M per axis, so the axis diversity, not the budget, decides.
+const AXIS_NODES = 10000000;
 // How many phase-1 endings to collect at one phase-1 depth.
 const PHASE1_TRIES_PER_DEPTH = 1000;
 // Nodes one phase-2 call may spend.  A single bad phase-1 ending can need a
 // phase-2 search of millions of nodes, so a call that exceeds its cap is
 // abandoned and the next ending is tried instead: good endings solve fast.
-const PHASE2_CALL_CAP = 2000000;
+const PHASE2_CALL_CAP = 1000000;
 // The deepest phase-2 answer worth looking for (phase 2 is rarely over 11).
 const PHASE2_MAX = 14;
 // The deepest phase-1 answer worth looking for.
@@ -437,19 +495,25 @@ function searchPhase2(t, start, maxLen, budget, callCap) {
 // promising ones first (smallest phase-2 heuristic), and keep the shortest
 // total.  Once any solution is known, later phase-2 calls only look for
 // something strictly shorter, which prunes them hard.
-function solveCube(startState, t) {
-  const { twistMove, flipMove, sliceMove, twistFlipDepth, sliceDepth, cornSliceDepth, edgeUDDepth } = t;
+const STATS = { last: null };
+const T0 = Date.now();
+function solveCube(startState, t, maxNodes = NODES_PER_CUBE) {
+  const tStart = Date.now();
+  const { twistMove, flipMove, sliceMove, twistFlipDepth, sliceDepth, cornSliceDepth, edgeUDDepth, twistSliceDepth, flipSliceDepth } = t;
   const startTw = twistOf(startState);
   const startFl = flipOf(startState);
   const startSl = sliceOf(startState);
-  const budget = { nodes: 0, max: NODES_PER_CUBE };
+  const budget = { nodes: 0, max: maxNodes };
   let bestLen = Infinity;
   let bestSeq = null;
+  let bestD1 = -1, bestD2 = -1, p1nodes = 0, p2nodes = 0, endingsTotal = 0;
 
   const h1 = (tw, fl, sl) => {
-    const a = twistFlipDepth[tw * 2048 + fl];
-    const b = sliceDepth[sl];
-    return a > b ? a : b;
+    let m = twistFlipDepth[tw * 2048 + fl];
+    const b = sliceDepth[sl]; if (b > m) m = b;
+    const c = twistSliceDepth[tw * 495 + sl]; if (c > m) m = c;
+    const d = flipSliceDepth[fl * 495 + sl]; if (d > m) m = d;
+    return m;
   };
   const h2of = (cp, eu, sp) => {
     const a = cornSliceDepth[cp * 24 + sp];
@@ -490,16 +554,22 @@ function solveCube(startState, t) {
   const firstH = h1(startTw, startFl, startSl);
   for (let d1 = firstH; d1 <= PHASE1_MAX; d1++) {
     if (d1 >= bestLen) break; // even a zero-move phase 2 cannot improve
+    const nBefore = budget.nodes;
     const endings = collectEndings(d1);
+    p1nodes += budget.nodes - nBefore;
+    endingsTotal += endings.length;
     endings.sort((a, b) => h2of(a.cp, a.eu, a.sp) - h2of(b.cp, b.eu, b.sp));
     for (const e of endings) {
       const limit = bestLen === Infinity ? PHASE2_MAX : Math.min(PHASE2_MAX, bestLen - d1 - 1);
       if (limit < h2of(e.cp, e.eu, e.sp)) continue;
+      const n2 = budget.nodes;
       const p2 = searchPhase2(t, e, limit, budget, PHASE2_CALL_CAP);
+      p2nodes += budget.nodes - n2;
       if (p2 !== null) {
         const total = d1 + p2.len;
         if (total < bestLen) {
           bestLen = total;
+          bestD1 = d1; bestD2 = p2.len;
           bestSeq = e.path.slice();
           for (const k of p2.path) bestSeq.push(G1_MOVES[k]);
         }
@@ -508,19 +578,246 @@ function solveCube(startState, t) {
     }
     if (budget.nodes >= budget.max) break;
   }
+  STATS.last = { d1: bestD1, d2: bestD2, nodes: budget.nodes, p1nodes, p2nodes, endings: endingsTotal, ms: Date.now() - tStart };
   return bestSeq;
 }
+// ---------------------------------------------------------------- optimal
+// Optimal (IDA*) finisher: search for a solution strictly shorter than
+// `bestLen`, using only admissible heuristics — exact distances in relaxed
+// problems, so each is a lower bound on the moves still needed:
+//   twistFlipDepth: moves to orient every corner and edge;
+//   sliceDepth: moves to seat the middle-slice edges in the middle slice;
+//   cornPerm18Depth / edgeUD18Depth / slicePerm18Depth: moves to permute
+//   the corners / the U-D edges / the middle-slice edges, orientations and
+//   everything else ignored.
+// IDA* with the classic bound-jump (next bound = smallest f that exceeded
+// the old one) finds the shortest solution first, so the first solution it
+// returns is optimal; the loop stops at bestLen, so it only ever returns
+// something shorter than the two-phase answer. Node-budgeted and
+// deterministic: fixed move order, no clock, no transposition table.
+function searchOptimal(startState, t, bestLen, nodeCap) {
+  const { twistMove, flipMove, sliceMove, twistFlipDepth, sliceDepth,
+    cornPerm18Move, edgeUD18Move, slicePerm18Move,
+    cornPerm18Depth, edgeUD18Depth, slicePerm18Depth,
+    twistSliceDepth, flipSliceDepth, cornSlice18Depth, edgeUDSlice18Depth } = t;
+  const nodes = { n: 0 };
+  const path = [];
+  let foundLen = -1;
+  let aborted = false;
+  function h(tw, fl, sl, cp, eu, sp) {
+    let m = twistFlipDepth[tw * 2048 + fl];
+    const b = sliceDepth[sl]; if (b > m) m = b;
+    const c = cornPerm18Depth[cp]; if (c > m) m = c;
+    const d = edgeUD18Depth[eu]; if (d > m) m = d;
+    const e = slicePerm18Depth[sp]; if (e > m) m = e;
+    const f = twistSliceDepth[tw * 495 + sl]; if (f > m) m = f;
+    const g = flipSliceDepth[fl * 495 + sl]; if (g > m) m = g;
+    const i = cornSlice18Depth[cp * 24 + sp]; if (i > m) m = i;
+    const j = edgeUDSlice18Depth[eu * 24 + sp]; if (j > m) m = j;
+    return m;
+  }
+  function dfs(tw, fl, sl, cp, eu, sp, g, bound, prevFace) {
+    if (aborted || nodes.n >= nodeCap) { aborted = true; return -1; }
+    nodes.n++;
+    const hv = h(tw, fl, sl, cp, eu, sp);
+    const f = g + hv;
+    if (f > bound) return f;
+    if (hv === 0) { foundLen = g; return -1; }
+    let minNext = Infinity;
+    const tRow = tw * 18, fRow = fl * 18, sRow = sl * 18;
+    const cRow = cp * 18, eRow = eu * 18, pRow = sp * 18;
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === prevFace) continue;
+      path.push(m);
+      const r = dfs(twistMove[tRow + m], flipMove[fRow + m], sliceMove[sRow + m],
+        cornPerm18Move[cRow + m], edgeUD18Move[eRow + m], slicePerm18Move[pRow + m],
+        g + 1, bound, face);
+      if (foundLen >= 0 || aborted || nodes.n >= nodeCap) return -1; // keep path
+      path.pop();
+      if (r > 0 && r < minNext) minNext = r;
+    }
+    return minNext;
+  }
+  const tw0 = twistOf(startState), fl0 = flipOf(startState), sl0 = sliceOf(startState);
+  const cp0 = cornPermOf(startState), eu0 = edgeUDOf(startState), sp0 = slicePermOf(startState);
+  const h0 = h(tw0, fl0, sl0, cp0, eu0, sp0);
+  let bound = h0;
+  while (bound < bestLen) {
+    const r = dfs(tw0, fl0, sl0, cp0, eu0, sp0, 0, bound, -1);
+    if (foundLen >= 0) return { len: foundLen, path: path.slice(), nodes: nodes.n, h0 };
+    if (aborted || nodes.n >= nodeCap) break;
+    if (r === Infinity || r <= bound) break;
+    bound = r;
+  }
+  return { len: -1, path: null, nodes: nodes.n, h0 };
+}
+
+// ---------------------------------------------------------------- targeted
+// Targeted depth-limited DFS: find ANY solution of length <= targetLen.
+// Unlike IDA* it spends its whole budget at the target depth instead of
+// re-searching every shallower bound. Two devices make it work:
+//   * a transposition table: a state first reached with more moves left has
+//     already been explored deeper, so a later visit with fewer moves left
+//     is pruned (keyed by a 32-bit hash of the six coordinates; a collision
+//     can only lose a potential improvement, never produce a wrong answer);
+//   * move ordering: children are tried in ascending heuristic order, the
+//     child's heuristic computed once and passed down, so the search dives
+//     toward promising lines first.
+// Deterministic: fixed move order, fixed table, no clock.
+function searchTarget(startState, t, targetLen, nodeCap) {
+  const { twistMove, flipMove, sliceMove, twistFlipDepth, sliceDepth,
+    cornPerm18Move, edgeUD18Move, slicePerm18Move,
+    cornPerm18Depth, edgeUD18Depth, slicePerm18Depth,
+    twistSliceDepth, flipSliceDepth, cornSlice18Depth, edgeUDSlice18Depth } = t;
+  const TT_MASK = (1 << 22) - 1;
+  const ttKey = new Uint32Array(1 << 22);
+  const ttVal = new Uint8Array(1 << 22);
+  const nodes = { n: 0 };
+  const path = [];
+  function h(tw, fl, sl, cp, eu, sp) {
+    let m = twistFlipDepth[tw * 2048 + fl];
+    const b = sliceDepth[sl]; if (b > m) m = b;
+    const c = cornPerm18Depth[cp]; if (c > m) m = c;
+    const d = edgeUD18Depth[eu]; if (d > m) m = d;
+    const e = slicePerm18Depth[sp]; if (e > m) m = e;
+    const f = twistSliceDepth[tw * 495 + sl]; if (f > m) m = f;
+    const g = flipSliceDepth[fl * 495 + sl]; if (g > m) m = g;
+    const i = cornSlice18Depth[cp * 24 + sp]; if (i > m) m = i;
+    const j = edgeUDSlice18Depth[eu * 24 + sp]; if (j > m) m = j;
+    return m;
+  }
+  function hash(tw, fl, sl, cp, eu, sp) {
+    let x = (tw * 2048 + fl) >>> 0;
+    x = Math.imul(x ^ (sl + 1), 2654435761) >>> 0;
+    x = Math.imul(x ^ (cp + 1), 2654435761) >>> 0;
+    x = Math.imul(x ^ (eu + 1), 2654435761) >>> 0;
+    x = Math.imul(x ^ (sp + 1), 2654435761) >>> 0;
+    return x;
+  }
+  function dfs(tw, fl, sl, cp, eu, sp, g, hv, prevFace) {
+    if (nodes.n >= nodeCap) return false;
+    nodes.n++;
+    if (hv === 0) return true;
+    const rem = targetLen - g;
+    if (hv > rem) return false;
+    const hh = hash(tw, fl, sl, cp, eu, sp);
+    const idx = hh & TT_MASK;
+    if (ttKey[idx] === hh && ttVal[idx] >= rem + 1) return false;
+    ttKey[idx] = hh; ttVal[idx] = rem + 1;
+    const tRow = tw * 18, fRow = fl * 18, sRow = sl * 18;
+    const cRow = cp * 18, eRow = eu * 18, pRow = sp * 18;
+    const kids = [];
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === prevFace) continue;
+      const ntw = twistMove[tRow + m], nfl = flipMove[fRow + m], nsl = sliceMove[sRow + m];
+      const ncp = cornPerm18Move[cRow + m], neu = edgeUD18Move[eRow + m], nsp = slicePerm18Move[pRow + m];
+      const ch = h(ntw, nfl, nsl, ncp, neu, nsp);
+      if (g + 1 + ch > targetLen) continue;
+      kids.push([ch, m, ntw, nfl, nsl, ncp, neu, nsp]);
+    }
+    kids.sort((a, b) => a[0] - b[0]);
+    for (const k of kids) {
+      path.push(k[1]);
+      if (dfs(k[2], k[3], k[4], k[5], k[6], k[7], g + 1, k[0], (k[1] / 3) | 0)) return true;
+      path.pop();
+      if (nodes.n >= nodeCap) return false;
+    }
+    return false;
+  }
+  const tw0 = twistOf(startState), fl0 = flipOf(startState), sl0 = sliceOf(startState);
+  const cp0 = cornPermOf(startState), eu0 = edgeUDOf(startState), sp0 = slicePermOf(startState);
+  const hv0 = h(tw0, fl0, sl0, cp0, eu0, sp0);
+  if (hv0 > targetLen) return { len: -1, path: null, nodes: 0, h0: hv0 };
+  const ok = dfs(tw0, fl0, sl0, cp0, eu0, sp0, 0, hv0, -1);
+  return ok ? { len: path.length, path: path.slice(), nodes: nodes.n, h0: hv0 }
+    : { len: -1, path: null, nodes: nodes.n, h0: hv0 };
+}
+
+// ---------------------------------------------------------------- 3-axis relabeling
+// Solving the same cube with a different U/D axis finds different (often
+// shorter) two-phase solutions, because phase 1's G1 subgroup depends on the
+// axis.  A frame relabeling renames the faces by a rotation rho of the label
+// frame: the new string's block X is the old block phi(X) = rho^-1(X), each
+// letter is relabeled by rho, and each block is rotated by g[X]
+// quarter-turns clockwise as seen from outside (the grid orientation changes
+// because the "up" direction of the view changes).  The (rho, phi, g)
+// triples below were verified against the kit's Cube: T(solved) = solved,
+// and T intertwines moves, T(apply(S, m)) = apply(T(S), mm(m)), for all 18
+// moves, where a move on new face f is a move on old face rho(f).
+// Rotating the facelet string in space instead does NOT work: it permutes
+// the centres and parses to a state with mismatched corner/edge parity
+// (unsolvable).  The letter relabeling is what keeps the centres
+// consistent, so the relabeled string parses with the ordinary parser and
+// the state is genuinely solvable.
+// Axis X: new U/D is the old F/B axis.  Axis Z: new U/D is the old L/R axis.
+// Together with the standard frame these are all three distinct axes.
+// (The opposite U/D direction on each axis was tried and adds nothing.)
+const AXES = {
+  X: { rho: { U: 'F', F: 'D', D: 'B', B: 'U', R: 'R', L: 'L' },
+       phi: { U: 'B', R: 'R', F: 'U', D: 'F', L: 'L', B: 'D' },
+       g: [2, 3, 0, 0, 1, 2] },
+  Z: { rho: { U: 'R', R: 'D', D: 'L', L: 'U', F: 'F', B: 'B' },
+       phi: { U: 'L', R: 'U', F: 'F', D: 'R', L: 'D', B: 'B' },
+       g: [1, 1, 1, 1, 1, 3] },
+};
+function rotBlockCW(blk, k) {
+  let a = blk.split('');
+  for (let t = 0; t < k; t++) a = [a[6], a[3], a[0], a[7], a[4], a[1], a[8], a[5], a[2]];
+  return a.join('');
+}
+// Relabel a facelet string into another axis frame (same physical cube).
+function relabelFacelets(str, ax) {
+  let out = '';
+  for (let f = 0; f < 6; f++) {
+    const oldFace = ax.phi[FACES[f]];
+    const blk = str.slice(9 * FACES.indexOf(oldFace), 9 * FACES.indexOf(oldFace) + 9);
+    out += rotBlockCW(blk, ax.g[f]).split('').map((ch) => ax.rho[ch]).join('');
+  }
+  return out;
+}
+// Map a move sequence from an axis frame back to the original frame: a move
+// on axis-frame face f is a move on original face phi(f), same power.
+function mapMovesBack(seq, ax) {
+  return seq.map((m) => FACES.indexOf(ax.phi[FACES[(m / 3) | 0]]) * 3 + (m % 3));
+}
+
 // ---------------------------------------------------------------- main
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const tables = buildTables();
+if (process.env.V2_DEBUG) console.error(`tables built in ${Date.now() - T0}ms`);
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const state = stateFromFacelets(facelets);
   let seq = null;
-  if (state !== null && !isSolved(state)) seq = solveCube(state, tables);
-  else if (state !== null) seq = [];
+  if (state !== null && !isSolved(state)) {
+    // Solve in all three axis frames and keep the shortest total: the same
+    // physical cube is a different state in each frame, and two-phase finds
+    // different-length solutions for it.  Each axis gets AXIS_NODES nodes.
+    seq = solveCube(state, tables, AXIS_NODES);
+    for (const axName of ['X', 'Z']) {
+      const ax = AXES[axName];
+      const rstate = stateFromFacelets(relabelFacelets(facelets, ax));
+      if (rstate === null) continue;
+      const rseq = solveCube(rstate, tables, AXIS_NODES);
+      if (rseq !== null && rseq.length > 0) {
+        const back = mapMovesBack(rseq, ax);
+        if (seq === null || back.length < seq.length) seq = back;
+      }
+    }
+  } else if (state !== null) seq = [];
+  if (process.env.V2_DEBUG && STATS.last) console.error(`${id}: len=${seq === null ? 'null' : seq.length} d1=${STATS.last.d1} d2=${STATS.last.d2} nodes=${STATS.last.nodes} p1nodes=${STATS.last.p1nodes} p2nodes=${STATS.last.p2nodes} endings=${STATS.last.endings} ms=${STATS.last.ms}`);
+  if (process.env.V2_OPT && seq !== null && seq.length > 0) {
+    const tOpt = Date.now();
+    const cap = parseInt(process.env.V2_OPT_CAP ?? '20000000', 10);
+    const target = parseInt(process.env.V2_OPT_TARGET ?? String(seq.length - 1), 10);
+    const opt = searchTarget(state, tables, target, cap);
+    console.error(`${id}: two-phase len=${seq.length} target=${target} found len=${opt.len} h0=${opt.h0} optNodes=${opt.nodes} optMs=${Date.now() - tOpt}`);
+    if (opt.len > 0 && opt.len < seq.length) seq = opt.path;
+  }
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'),
     (seq === null ? '' : seq.map((m) => MOVE_NAME[m]).join(' ')) + '\n');
